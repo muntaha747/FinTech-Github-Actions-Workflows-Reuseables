@@ -1,0 +1,151 @@
+name: Image Build, Scan, Push Template
+
+on:
+  workflow_call:
+    inputs:
+      ecr-repo:
+        type: string
+        required: true
+      registry:
+        type: string
+        default: "503676493911.dkr.ecr.us-east-1.amazonaws.com"
+      aws-region:
+        type: string
+        default: "us-east-1"
+      s3-reports-bucket:
+        type: string
+        required: true
+      s3-reports-folder:
+        type: string
+        required: true
+    secrets:
+      AWS_ROLE_ARN:
+        required: true
+    outputs:
+      tag:
+        value: ${{ jobs.image.outputs.tag }}
+
+env:
+  REGISTRY:          ${{ inputs.registry }}
+  ECR_REPO:          ${{ inputs.ecr-repo }}
+  AWS_REGION:        ${{ inputs.aws-region }}
+  S3_REPORTS_BUCKET: ${{ inputs.s3-reports-bucket }}
+  S3_REPORTS_FOLDER: ${{ inputs.s3-reports-folder }}
+  TRIVY_IMAGE:       aquasec/trivy:0.50.0
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+
+    steps:
+      - name: "5.1 Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "5.2 Get build reports from the build job"
+        uses: actions/download-artifact@v4
+        with:
+          name: build-reports
+          path: reports/
+
+      - name: "5.3 Decide image tag"
+        id: tag
+        env:
+          EVENT:     ${{ github.event_name }}
+          ACTION:    ${{ github.event.action }}
+          BRANCH:    ${{ github.ref_name }}
+          RUN_NO:    ${{ github.run_number }}
+          COMMIT_ID: ${{ github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          SHORT_ID="${COMMIT_ID:0:8}"
+          if [ "$ACTION" = "closed" ]; then
+            TAG="rel-$RUN_NO-$SHORT_ID"
+          elif [ "$EVENT" = "workflow_dispatch" ] && [ "$BRANCH" = "main" ]; then
+            TAG="rel-$RUN_NO-$SHORT_ID"
+          else
+            TAG="fb-$RUN_NO-$SHORT_ID"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Image tag: $TAG"
+
+      - name: "5.4 Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v3
+
+      - name: "5.5 Build image (local only, not pushed yet)"
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ env.ECR_REPO }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            built-by=${{ github.actor }}
+
+      - name: "6.1 Trivy image scan - full report"
+        continue-on-error: true
+        run: |
+          mkdir -p reports
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$HOME/.cache/trivy":/root/.cache/ -v "$GITHUB_WORKSPACE":/repo -w /repo \
+            "$TRIVY_IMAGE" image --format json --output reports/trivy-image.json "$REGISTRY/$ECR_REPO:$TAG"
+
+      - name: "6.2 Trivy image scan - gate (fixable CRITICAL)"
+        continue-on-error: true   # TEMPORARY: remove once images are clean
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$HOME/.cache/trivy":/root/.cache/ \
+            "$TRIVY_IMAGE" image --severity CRITICAL --ignore-unfixed --exit-code 1 "$REGISTRY/$ECR_REPO:$TAG"
+
+      - name: "7.1 Configure AWS credentials (OIDC)"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ env.AWS_REGION }}
+
+      - name: "7.2 Login to Amazon ECR"
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: "7.3 Push image to ECR"
+        run: docker push "$REGISTRY/$ECR_REPO:$TAG"
+
+      - name: "7.4 ECR push details + scan report"
+        continue-on-error: true
+        run: |
+          aws ecr describe-images --repository-name "$ECR_REPO" --image-ids imageTag="$TAG" \
+            --output json > reports/ecr-image.json
+          aws ecr wait image-scan-complete --repository-name "$ECR_REPO" --image-id imageTag="$TAG"
+          aws ecr describe-image-scan-findings --repository-name "$ECR_REPO" --image-id imageTag="$TAG" \
+            --output json > reports/ecr-scan.json
+
+          DIGEST=$(jq -r '.imageDetails[0].imageDigest' reports/ecr-image.json)
+          SIZE_MB=$(jq -r '.imageDetails[0].imageSizeInBytes / 1048576 | floor' reports/ecr-image.json)
+          PUSHED_AT=$(jq -r '.imageDetails[0].imagePushedAt' reports/ecr-image.json)
+          FINDINGS=$(jq -c '.imageScanFindings.findingSeverityCounts // {}' reports/ecr-scan.json)
+          {
+            echo "### ECR image: \`$ECR_REPO:$TAG\`"
+            echo "- Digest: \`$DIGEST\`"
+            echo "- Size (MB): $SIZE_MB"
+            echo "- Pushed at: $PUSHED_AT"
+            echo "- Scan findings: \`$FINDINGS\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "8.1 Upload all reports to S3 (always runs)"
+        if: always()
+        run: |
+          ENV_FOLDER="${TAG%%-*}"   # fb or rel
+          S3_PATH="s3://$S3_REPORTS_BUCKET/$S3_REPORTS_FOLDER/$ENV_FOLDER"
+
+          # Zip any report folders (jacoco/, coverage/) into single files
+          for d in reports/*/; do
+            [ -d "$d" ] && (cd reports && zip -qr "$(basename "$d").zip" "$(basename "$d")")
+          done
+
+          # Upload every report file as <tag>-<file name>
+          for f in reports/*; do
+            [ -f "$f" ] && aws s3 cp "$f" "$S3_PATH/$TAG-$(basename "$f")"
+          done

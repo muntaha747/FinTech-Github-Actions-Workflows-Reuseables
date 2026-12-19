@@ -1,0 +1,56 @@
+name: CD Trigger Template
+
+on:
+  workflow_call:
+    inputs:
+      cd-repo:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+      ecr-repo:
+        type: string
+        required: true
+      registry:
+        type: string
+        default: "503676493911.dkr.ecr.us-east-1.amazonaws.com"
+      test-environment:
+        type: string
+        default: "functional"
+    secrets:
+      GH_PAT:
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "9.1 Trigger CD repo for each test environment"
+        env:
+          GH_PAT:   ${{ secrets.GH_PAT }}
+          CD_REPO:  ${{ inputs.cd-repo }}
+          TAG:      ${{ inputs.tag }}
+          ECR_REPO: ${{ inputs.ecr-repo }}
+          REGISTRY: ${{ inputs.registry }}
+          TEST_ENV: ${{ inputs.test-environment }}
+          ACTION:   ${{ github.event.action }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            ENVS="$TEST_ENV"
+            [ "$TEST_ENV" = "regression-and-integration" ] && ENVS="regression integration"
+          elif [ "$ACTION" = "closed" ]; then
+            ENVS="regression integration"
+          else
+            ENVS="functional"
+          fi
+
+          for ENV in $ENVS; do
+            echo "CD: $ENV <- $TAG"
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $GH_PAT" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$CD_REPO/actions/workflows/deploy.yml/dispatches" \
+              -d "{\"ref\":\"main\",\"inputs\":{\"ECRURL\":\"$REGISTRY/\",\"REPO\":\"$ECR_REPO\",\"IMAGE\":\"$TAG\",\"TEST\":\"$ENV\"}}"
+            sleep 60
+          done

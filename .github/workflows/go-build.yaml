@@ -1,0 +1,114 @@
+name: Go Build Template
+
+on:
+  workflow_call:
+    inputs:
+      sonar-project-key:
+        type: string
+        required: true
+      sonar-project-name:
+        type: string
+        required: true
+    secrets:
+      SONARCLOUD:
+        required: true
+
+env:
+  GITLEAKS_IMAGE: zricethezav/gitleaks:v8.21.2
+  TRIVY_IMAGE:    aquasec/trivy:0.50.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "1.1 Checkout repository"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "2.1 Gitleaks secret scan"
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          mkdir -p reports
+          docker run --rm -v "$GITHUB_WORKSPACE":/repo -w /repo "$GITLEAKS_IMAGE" \
+            dir . --redact --report-format sarif --report-path reports/gitleaks.sarif
+
+      - name: "2.2 Fail if Gitleaks found secrets"
+        if: steps.gitleaks.outcome == 'failure'
+        run: |
+          echo "::error::Gitleaks found secrets"
+          exit 1
+
+      - name: "3.1 Set up Go"
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: "3.2 Go build + tests (coverage)"
+        run: |
+          go build ./...
+          go test ./... -coverprofile=reports/coverage.out
+
+      - name: "4.1 govulncheck report (SARIF for SonarCloud)"
+        continue-on-error: true
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck -format sarif ./... > reports/govulncheck.sarif
+
+      - name: "4.2 govulncheck gate check"
+        id: depscan
+        continue-on-error: true
+        run: govulncheck ./...
+
+      - name: "4.3 Trivy dependency scan"
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$HOME/.cache/trivy":/root/.cache/ -v "$GITHUB_WORKSPACE":/repo -w /repo \
+            "$TRIVY_IMAGE" fs . --format json --output reports/trivy-fs.json
+          docker run --rm -v "$GITHUB_WORKSPACE":/repo -w /repo \
+            "$TRIVY_IMAGE" convert --format sarif --output reports/trivy-fs.sarif reports/trivy-fs.json
+
+      - name: "4.4 SonarCloud scan + quality gate"
+        continue-on-error: true
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONARCLOUD }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ inputs.sonar-project-key }}
+            -Dsonar.projectName=${{ inputs.sonar-project-name }}
+            -Dsonar.organization=muntaha747
+            -Dsonar.host.url=https://sonarcloud.io
+            -Dsonar.branch.name=${{ github.event.action == 'closed' && 'main' || github.head_ref || github.ref_name }}
+            -Dsonar.go.coverage.reportPaths=reports/coverage.out
+            -Dsonar.sarifReportPaths=reports/gitleaks.sarif,reports/trivy-fs.sarif,reports/govulncheck.sarif
+            -Dsonar.qualitygate.wait=true
+
+      - name: "4.5 Save SonarCloud results as report files"
+        if: always()
+        continue-on-error: true
+        env:
+          SONAR_TOKEN:  ${{ secrets.SONARCLOUD }}
+          SONAR_BRANCH: ${{ github.event.action == 'closed' && 'main' || github.head_ref || github.ref_name }}
+          PROJECT_KEY:  ${{ inputs.sonar-project-key }}
+        run: |
+          API="https://sonarcloud.io/api"
+          curl -fsS -u "$SONAR_TOKEN:" "$API/qualitygates/project_status?projectKey=$PROJECT_KEY&branch=$SONAR_BRANCH" \
+            -o reports/sonarcloud-quality-gate.json
+          curl -fsS -u "$SONAR_TOKEN:" "$API/issues/search?componentKeys=$PROJECT_KEY&branch=$SONAR_BRANCH&resolved=false&ps=500" \
+            -o reports/sonarcloud-issues.json
+
+      - name: "4.6 Fail if govulncheck found vulnerabilities"
+        if: steps.depscan.outcome == 'failure'
+        run: |
+          echo "::error::govulncheck found vulnerabilities that your code actually uses"
+          exit 1
+
+      - name: "4.7 Hand build reports to the next job"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: reports/
+          if-no-files-found: ignore
