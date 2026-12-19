@@ -1,4 +1,4 @@
-name: CD Trigger Template
+name: CD Repo Trigger Template
 
 on:
   workflow_call:

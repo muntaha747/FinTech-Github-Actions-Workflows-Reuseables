@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: "1.1 Checkout repository"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -43,7 +43,7 @@ jobs:
           exit 1
 
       - name: "3.1 Set up Java 17"
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '17'
@@ -69,8 +69,16 @@ jobs:
         env:
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
         run: |
+          if [ -z "$NVD_API_KEY" ]; then
+            echo "::error::NVD_API_KEY is missing"
+            exit 1
+          fi
+
+          set +e
           mvn -B dependency-check:check -DnvdApiKey="$NVD_API_KEY"
-          cp target/dependency-check-report.* reports/ || true
+          SCAN_EXIT_CODE=$?
+          cp target/dependency-check-report.* reports/ 2>/dev/null || true
+          exit "$SCAN_EXIT_CODE"
 
       - name: "4.3 Trivy dependency scan"
         continue-on-error: true
@@ -81,7 +89,7 @@ jobs:
             "$TRIVY_IMAGE" convert --format sarif --output reports/trivy-fs.sarif reports/trivy-fs.json
 
       - name: "4.4 Set up Java 21 for SonarCloud"
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '21'
