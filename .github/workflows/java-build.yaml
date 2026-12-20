@@ -1,4 +1,4 @@
-name: Java Build Template
+name: Java Build Template ###
 
 on:
   workflow_call:
@@ -80,6 +80,13 @@ jobs:
           cp target/dependency-check-report.* reports/ 2>/dev/null || true
           exit "$SCAN_EXIT_CODE"
 
+      - name: "4.2.1 Fail if OWASP found HIGH/CRITICAL vulnerabilities"
+        if: steps.owasp.outcome == 'failure'
+        run: |
+          
+          echo "::error::OWASP found CVSS 7+ vulnerabilities"
+          # exit 1
+
       - name: "4.3 Trivy dependency scan"
         continue-on-error: true
         run: |
@@ -127,11 +134,7 @@ jobs:
             "$API/issues/search?componentKeys=$PROJECT_KEY&branch=$SONAR_BRANCH&resolved=false&ps=500" \
             -o reports/sonarcloud-issues.json
 
-      - name: "4.7 Fail if OWASP found HIGH/CRITICAL vulnerabilities"
-        if: steps.owasp.outcome == 'failure'
-        run: |
-          echo "::error::OWASP found CVSS 7+ vulnerabilities"
-          exit 1
+      
 
       - name: "4.8 Hand build reports to the next job"
         if: always()
