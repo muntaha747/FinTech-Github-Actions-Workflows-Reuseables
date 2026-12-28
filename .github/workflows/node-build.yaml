@@ -53,6 +53,10 @@ jobs:
         run: |
           npm ci
           npm test -- --coverage
+      
+      - name: Check Code Coverage
+        run: |
+          ls -l coverage/
 
       - name: "4.1 npm audit report"
         continue-on-error: true
