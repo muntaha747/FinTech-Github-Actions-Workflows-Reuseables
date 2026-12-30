@@ -50,16 +50,23 @@ jobs:
           go build ./...
           go test ./... -coverprofile=reports/coverage.out
 
+      - name: "4.0 Install govulncheck"
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
       - name: "4.1 govulncheck report (SARIF for SonarCloud)"
         continue-on-error: true
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck -format sarif ./... > reports/govulncheck.sarif
+        run: govulncheck -format sarif ./... > reports/govulncheck.sarif
 
       - name: "4.2 govulncheck gate check"
         id: depscan
         continue-on-error: true
         run: govulncheck ./...
+
+      - name: "4.2.1 Fail if govulncheck found vulnerabilities"
+        if: steps.depscan.outcome == 'failure'
+        run: |
+          echo "::error::govulncheck found vulnerabilities that your code actually uses"
+          exit 1
 
       - name: "4.3 Trivy dependency scan"
         continue-on-error: true
@@ -99,13 +106,8 @@ jobs:
           curl -fsS -u "$SONAR_TOKEN:" "$API/issues/search?componentKeys=$PROJECT_KEY&branch=$SONAR_BRANCH&resolved=false&ps=500" \
             -o reports/sonarcloud-issues.json
 
-      - name: "4.6 Fail if govulncheck found vulnerabilities"
-        if: steps.depscan.outcome == 'failure'
-        run: |
-          echo "::error::govulncheck found vulnerabilities that your code actually uses"
-          exit 1
-
-      - name: "4.7 Hand build reports to the next job"
+      
+      - name: "4.6 Hand build reports to the next job"
         if: always()
         uses: actions/upload-artifact@v7
         with:
